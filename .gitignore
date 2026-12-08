@@ -1,0 +1,26 @@
+# Secrets & local environment (NEVER COMMIT)
+.env
+.env.local
+
+# Python / uv
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Local runtime data, PDFs, rendered page images & vector/SQLite stores
+data/pages/
+data/uploads/
+data/sample_pdfs/
+data/qdrant_storage/
+data/vision_rag.db
+data/vision_rag.db-*
+data/benchmark_results/
+
+# OS noise
+.DS_Store
+Thumbs.db
