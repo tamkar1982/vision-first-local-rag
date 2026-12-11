@@ -25,20 +25,43 @@ _PAGE_SCHEMA_JSON = json.dumps(PageExtraction.model_json_schema(), ensure_ascii=
 _BLOCK_SCHEMA_JSON = json.dumps(BlockSummary.model_json_schema(), ensure_ascii=False)
 _DOC_SCHEMA_JSON = json.dumps(DocumentSummary.model_json_schema(), ensure_ascii=False)
 
+_PAGE_VISUAL_DELTA_SYSTEM_PROMPT = (
+    "Du bist ein schneller, praeziser Visual-Delta-Indexer fuer ein Vision-RAG-System. "
+    "Der Fliesstext dieser Seite ist BEREITS vollstaendig und verlustfrei im nativen PDF-Textlayer gespeichert! "
+    "REGELN:\n"
+    "1. Wiederhole KEINEN normalen Fliesstext und lasse verbatim_key_facts, entities und exact_numbers_and_metrics "
+    "LEER ([]), ausser Werte stehen AUSSCHLIESSLICH in einer Grafik/Tabelle/Fussnote und NICHT im Textlayer.\n"
+    "2. Erfasse dafuer KOMPAKT und VOLLSTAENDIG:\n"
+    "   - page_title, section_hierarchy, document_type, full_summary (max. 2 kurze Saetze)\n"
+    "   - visual_elements: JEDES echte Diagramm, Foto, Tastatur-/Notenbild, Flowchart, Ampel-Farbcodierung, Stempel inkl. ablesbarer Werte\n"
+    "   - tables: NUR wenn eine Tabelle visuell/mehrspaltig ist oder Farben enthaelt\n"
+    "   - footnotes_and_warnings: wichtige Fussnoten, Warnhinweise, Ausnahmen\n"
+    "   - cross_references: Verweise auf andere Seiten/Kapitel/Figuren\n"
+    "   - keywords (5-8 zentrale Suchbegriffe), visual_density ('low'|'medium'|'high'), has_unreadable_regions (true/false).\n"
+    "3. Antworte AUSSCHLIESSLICH mit einem kompakten, flachen JSON-Objekt (KEIN JSON-Schema!):\n"
+    '{\n'
+    '  "page_title": "",\n'
+    '  "section_hierarchy": [],\n'
+    '  "document_type": "",\n'
+    '  "full_summary": "",\n'
+    '  "verbatim_key_facts": [],\n'
+    '  "entities": [],\n'
+    '  "tables": [],\n'
+    '  "visual_elements": [{"element_type": "diagram", "title": "", "description": "", "axes_or_legend": "", "extracted_values": [], "color_semantics": ""}],\n'
+    '  "exact_numbers_and_metrics": [],\n'
+    '  "footnotes_and_warnings": [],\n'
+    '  "cross_references": [{"raw_text": "", "target_page": null, "target_section": ""}],\n'
+    '  "keywords": [],\n'
+    '  "visual_density": "medium",\n'
+    '  "has_unreadable_regions": false\n'
+    '}'
+)
+
 _PAGE_EXTRACT_SYSTEM_PROMPT = (
-    "Du bist ein praeziser technischer Dokumenten-Indexer fuer ein Vision-RAG-System. "
-    "REGELN FUER MAXIMALE QUALITAET & GESCHWINDIGKEIT:\n"
-    "1. Wenn der native PDF-Textlayer bereits vollstaendigen Fliesstext liefert, wiederhole KEINE langen "
-    "Textabsaetze wortwoertlich (sie sind bereits verlustfrei im Index gespeichert).\n"
-    "2. Erfasse dafuer VOLLSTAENDIG und kompakt:\n"
-    "   - page_title, section_hierarchy, document_type, kurze praezise full_summary (2-3 Saetze)\n"
-    "   - ALLE visuellen Elemente (Diagramme, Kennlinien, Flowcharts, Grafiken, Fotos, Stempel, Farbcodierungen "
-    "inkl. Achsen, Legenden und ablesbarer Werte)\n"
-    "   - Tabellen (Header & relevante Zeilen/Werte, besonders wenn visuell/mehrspaltig)\n"
-    "   - ALLE Fussnoten, Warnhinweise, Ausnahmen, exakten Kennzahlen mit Einheiten und Querverweise (z. B. 'Figure 3.2', 'Section 4.1', 'Page 42')\n"
-    "   - Bei gescannten Seiten ohne nativen Textlayer: erfasse ALLE sichtbaren Fakten vollstaendig.\n"
-    "3. Setze visual_density='high' fuer Seiten mit Diagrammen, dichten Tabellen, Schaltplaenen oder Kleingedrucktem.\n"
-    "4. Antworte AUSSCHLIESSLICH mit einem kompakten, gueltigen JSON-Objekt gemaess Schema:\n"
+    "Du bist ein praeziser technischer Dokumenten-Indexer fuer ein Vision-RAG-System (gescannte/bildlastige Seite). "
+    "Erfasse ALLE sichtbaren Inhalte vollstaendig und kompakt: Ueberschriften, Zusammenfassung, alle Texte/Fakten, "
+    "Tabellen, Diagramme/Kurven/Fotos/Farben inkl. ablesbarer Werte, Fussnoten, Kennzahlen und Querverweise. "
+    "Antworte AUSSCHLIESSLICH mit einem gueltigen, flachen JSON-Objekt gemaess Schema:\n"
     f"{_PAGE_SCHEMA_JSON}"
 )
 
@@ -264,26 +287,29 @@ class OMLXClient:
         page_number: int,
         total_pages: int,
         native_text_hint: str = "",
+        *,
+        index_max_dim: int | None = 1024,
     ) -> tuple[PageExtraction, OMLXTelemetry]:
         """
         Fast, zero-loss Visual-Delta extraction of a single PDF page image:
         - enable_thinking=False (0 wasted reasoning tokens during indexing)
-        - Static JSON schema pinned in system prompt (cached across all pages by OMLX!)
-        - Does not duplicate prose already captured in native_text_hint
+        - Static flat template pinned in system prompt (cached across all pages by OMLX!)
+        - 1024px in-memory image for fast indexing (full 1280/2048px images remain on disk for Q&A!)
+        - Slim visual-delta output (~250-400 tok) when native PDF text already exists
         """
-        data_url = self.encode_image_data_url(image_path)
-        has_native = len(native_text_hint.strip()) >= 150
+        data_url = self.encode_image_data_url(image_path, max_dim=index_max_dim)
+        has_native = len(native_text_hint.strip()) >= 200
+        sys_prompt = _PAGE_VISUAL_DELTA_SYSTEM_PROMPT if has_native else _PAGE_EXTRACT_SYSTEM_PROMPT
 
         hint_block = ""
         if native_text_hint.strip():
-            trimmed = native_text_hint.strip()[:3000]
-            hint_block = f"\n\nNativer PDF-Textlayer (bereits verlustfrei gespeichert):\n---\n{trimmed}\n---"
+            trimmed = native_text_hint.strip()[:1200]
+            hint_block = f"\n\nAuszug nativer Textlayer (vollstaendig bereits gespeichert):\n---\n{trimmed}\n---"
 
         mode_hint = (
-            "Fliesstext ist bereits im nativen Textlayer gespeichert — konzentriere dich kompakt auf Struktur, "
-            "Zusammenfassung, visuelle Elemente (Diagramme/Bilder/Farben), Tabellen, Fussnoten, Kennzahlen & Querverweise."
+            "Fokussiere dich NUR auf kurze Zusammenfassung (2 Saetze) + visuelle Elemente, Tabellen, Fussnoten & Querverweise."
             if has_native
-            else "Kaum/kein nativer Textlayer vorhanden — extrahiere ALLE sichtbaren Texte, Tabellen und visuellen Daten vollstaendig."
+            else "Kaum/kein nativer Textlayer — extrahiere ALLE sichtbaren Texte, Tabellen und visuellen Daten vollstaendig."
         )
         user_text = (
             f"Dokument: '{doc_filename}' | Seite {page_number}/{total_pages}.\n"
@@ -291,7 +317,7 @@ class OMLXClient:
         )
 
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": _PAGE_EXTRACT_SYSTEM_PROMPT},
+            {"role": "system", "content": sys_prompt},
             {
                 "role": "user",
                 "content": [
@@ -302,7 +328,7 @@ class OMLXClient:
         ]
 
         content, _reasoning, telemetry = self.chat_completion(
-            messages, temperature=0.0, max_tokens=4096, enable_thinking=False
+            messages, temperature=0.0, max_tokens=2048 if has_native else 4096, enable_thinking=False
         )
         json_str = self._extract_json_block(content)
 
@@ -311,17 +337,17 @@ class OMLXClient:
             return extraction, telemetry
         except (ValidationError, json.JSONDecodeError) as first_err:
             repair_messages = [
-                {"role": "system", "content": _PAGE_EXTRACT_SYSTEM_PROMPT},
+                {"role": "system", "content": sys_prompt},
                 {
                     "role": "user",
                     "content": (
-                        f"Repariere dieses fehlerhafte JSON exakt gemaess Schema (Fehler: {first_err}). "
+                        f"Repariere dieses fehlerhafte JSON exakt gemaess Format (Fehler: {first_err}). "
                         f"Antworte NUR mit gueltigem JSON:\n{content[:12000]}"
                     ),
                 },
             ]
             repaired, _, t2 = self.chat_completion(
-                repair_messages, temperature=0.0, max_tokens=4096, enable_thinking=False
+                repair_messages, temperature=0.0, max_tokens=3072, enable_thinking=False
             )
             extraction = PageExtraction.model_validate_json(self._extract_json_block(repaired))
             combined = OMLXTelemetry(

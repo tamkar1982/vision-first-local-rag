@@ -59,7 +59,7 @@ with st.sidebar:
     st.divider()
     st.header("2. PDF hochladen & indizieren")
     uploaded = st.file_uploader("PDF-Datei auswaehlen", type=["pdf"])
-    block_size = st.number_input("Seiten pro Kontextblock (X)", min_value=2, max_value=20, value=settings.block_size_pages)
+    block_size = st.number_input("Seiten pro Kontextblock (0 = Auto: 4 / 10 / 12)", min_value=0, max_value=25, value=0)
     smart_routing = st.checkbox("Smart-Routing (Prose schnell, Bilder/Tabellen/Boxen an VLM)", value=True)
     force_reingest = st.checkbox("Erneut einlesen (Force)", value=False)
     if uploaded is not None and st.button("Verlustfrei in 3 Ebenen indizieren", type="primary"):
@@ -74,7 +74,7 @@ with st.sidebar:
         res = ingestor.ingest_pdf(
             save_path,
             force=force_reingest,
-            block_size=int(block_size),
+            block_size=int(block_size) if int(block_size) > 0 else None,
             smart_routing=smart_routing,
             progress_cb=_cb,
         )

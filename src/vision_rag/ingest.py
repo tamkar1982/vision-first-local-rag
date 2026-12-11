@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
@@ -65,33 +66,96 @@ def _detect_printed_page_offset(pdf: pymupdf.Document) -> int:
     return diffs[len(diffs) // 2]
 
 
-def _classify_page_visual(page: pymupdf.Page, native_text: str) -> tuple[bool, list[str]]:
+def resolve_block_size(total_pages: int, requested: int | None = None) -> int:
+    """Auto-adaptive X-page block size unless explicitly overridden by user."""
+    if requested is not None and requested > 0:
+        return requested
+    if total_pages <= 16:
+        return 4
+    if total_pages <= 80:
+        return 10
+    return 12
+
+
+def _find_template_drawing_rects(pdf: pymupdf.Document) -> set[tuple[float, float, float, float]]:
     """
-    Conservative fail-safe detector: returns (needs_vlm, trigger_reasons).
-    Routes ANY page with images, tables, >1 vector drawing (catches shaded callouts!),
-    low/scanned text, or tiny footnotes (<7.8pt) to Qwen4-35B Vision.
+    Detect repeated master/template drawings (identical bounding box on >=40% of pages, e.g.
+    eBook page borders, header/footer bars, corporate logos) so they don't trigger false VLM calls.
+    """
+    total = len(pdf)
+    if total < 4:
+        return set()
+    freq: Counter[tuple[float, float, float, float]] = Counter()
+    for page in pdf:
+        seen: set[tuple[float, float, float, float]] = set()
+        for d in page.get_drawings():
+            r = d.get("rect")
+            if r is not None:
+                key = (round(r.x0, 0), round(r.y0, 0), round(r.x1, 0), round(r.y1, 0))
+                seen.add(key)
+        for k in seen:
+            freq[k] += 1
+    threshold = max(3, int(total * 0.4))
+    return {k for k, cnt in freq.items() if cnt >= threshold}
+
+
+def _classify_page_visual(
+    page: pymupdf.Page,
+    native_text: str,
+    template_rects: set[tuple[float, float, float, float]] | None = None,
+) -> tuple[bool, list[str]]:
+    """
+    Conservative template-aware detector: returns (needs_vlm, trigger_reasons).
+    Ignores repeated master-page template chrome, 1-2.5pt divider hairlines, full-page backgrounds,
+    and tiny header/footer page numbers — while routing EVERY real image, table, diagram,
+    callout box, scan, or body footnote (<7.8pt) to Qwen4-35B Vision.
     """
     triggers: list[str] = []
+    tpl = template_rects or set()
+    pw, ph = float(page.rect.width or 1.0), float(page.rect.height or 1.0)
+
     imgs = len(page.get_images())
     if imgs > 0:
         triggers.append(f"images={imgs}")
-    drawings = len(page.get_drawings())
-    if drawings > 1:
-        triggers.append(f"drawings={drawings}")
+
+    content_drawings = 0
+    for d in page.get_drawings():
+        r = d.get("rect")
+        if r is not None:
+            key = (round(r.x0, 0), round(r.y0, 0), round(r.x1, 0), round(r.y1, 0))
+            if key in tpl:
+                continue
+            w = r.x1 - r.x0
+            h = r.y1 - r.y0
+            # Skip decorative 1-2.5pt horizontal/vertical divider hairlines
+            if w <= 2.5 or h <= 2.5:
+                continue
+            # Skip full-page background fills
+            if w >= 0.92 * pw and h >= 0.92 * ph:
+                continue
+        content_drawings += 1
+    if content_drawings > 2:
+        triggers.append(f"content_drawings={content_drawings}")
+
     tables = len(page.find_tables().tables)
     if tables > 0:
         triggers.append(f"tables={tables}")
+
     if len(native_text.strip()) < 200:
         triggers.append(f"low_text={len(native_text.strip())}")
 
-    min_font = 99.0
+    # Check tiny footnote fonts ONLY in the content body (excluding top/bottom 8% running headers/footers)
+    body_min_font = 99.0
     for blk in page.get_text("dict").get("blocks", []):
+        bbox = blk.get("bbox")
+        if bbox and (bbox[3] < 0.08 * ph or bbox[1] > 0.92 * ph):
+            continue
         for ln in blk.get("lines", []):
             for sp in ln.get("spans", []):
                 if sp.get("text", "").strip():
-                    min_font = min(min_font, float(sp.get("size", 99.0)))
-    if min_font < 7.8:
-        triggers.append(f"min_font={min_font:.1f}pt")
+                    body_min_font = min(body_min_font, float(sp.get("size", 99.0)))
+    if body_min_font < 7.8:
+        triggers.append(f"body_min_font={body_min_font:.1f}pt")
 
     return len(triggers) > 0, triggers
 
@@ -207,14 +271,14 @@ class VisionPDFIngestor:
         if not path.exists() or path.suffix.lower() != ".pdf":
             raise FileNotFoundError(f"PDF not found or invalid extension: {path}")
 
-        blk_size = block_size or self.cfg.block_size_pages
         max_workers = max(1, min(workers, 12))
         sha256 = _sha256_file(path)
         existing = self.store.get_document_by_sha256(sha256)
 
         if existing and existing.get("status") == "complete" and not force and not rebuild_blocks:
+            blk_check = resolve_block_size(int(existing["total_pages"]), block_size)
             q_counts = self.qdrant.count_by_level(existing["doc_id"])
-            expected_blocks = math.ceil(existing["total_pages"] / blk_size)
+            expected_blocks = math.ceil(existing["total_pages"] / blk_check)
             if (
                 q_counts["page"] == existing["total_pages"]
                 and q_counts["block"] == expected_blocks
@@ -236,7 +300,9 @@ class VisionPDFIngestor:
 
         pdf = pymupdf.open(str(path))
         total_pages = len(pdf)
+        blk_size = resolve_block_size(total_pages, block_size)
         printed_page_offset = _detect_printed_page_offset(pdf)
+        template_rects = _find_template_drawing_rects(pdf) if smart_routing else set()
         self.store.upsert_document(
             doc_id=doc_id,
             filename=path.name,
@@ -300,7 +366,7 @@ class VisionPDFIngestor:
 
                 needs_vlm = True
                 if smart_routing:
-                    needs_vlm, _triggers = _classify_page_visual(page, native_text)
+                    needs_vlm, _triggers = _classify_page_visual(page, native_text, template_rects)
 
                 if not needs_vlm:
                     fast_ext = _build_fast_prose_extraction(native_text, total_pages)
@@ -358,6 +424,7 @@ class VisionPDFIngestor:
                         page_number=job["page_num"],
                         total_pages=total_pages,
                         native_text_hint=job["native_text"],
+                        index_max_dim=self.cfg.vision_hires_max_dim,
                     )
                     extraction = extraction_hr
                     tel.total_tokens += tel_hr.total_tokens

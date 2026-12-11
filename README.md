@@ -90,35 +90,42 @@ vision_rag_poc/
 
 ---
 
-## Schnellstart (Windows & macOS)
+## Schnellstart (1-Klick-Startskripte für Windows & macOS)
 
 Voraussetzungen: **Python 3.11+**, [**uv**](https://docs.astral.sh/uv/) und eine laufende lokale OMLX- oder OpenAI-kompatible Vision-API.
 
+1. Lokale Konfiguration anlegen (`.env` wird von Git ignoriert):
+   ```bash
+   cp .env.example .env
+   # -> OMLX_BASE_URL, OMLX_API_KEY und OMLX_MODEL in .env eintragen
+   ```
+2. **Direkt starten:**
+   - **Windows (Doppelklick):** `start.bat` startet automatisch die interaktive Web-UI (`http://localhost:8501`).
+   - **Windows (PowerShell):**
+     ```powershell
+     .\start.ps1                          # Streamlit Web-UI (Standard)
+     .\start.ps1 status                   # OMLX-Verbindung & Qdrant-Audit pruefen
+     .\start.ps1 ingest "pfad\datei.pdf"  # PDF verlustfrei in 3 Ebenen einlesen
+     .\start.ps1 chat                     # Multi-Turn Hybrid-Vision-Chat (KV-Cache)
+     .\start.ps1 benchmark                # 3-Modi-Benchmark starten
+     ```
+   - **macOS / Linux (z. B. direkt auf dem Mac Studio):**
+     ```bash
+     chmod +x start.sh
+     ./start.sh                           # Streamlit Web-UI
+     ./start.sh chat                      # Multi-Turn Hybrid-Vision-Chat
+     ./start.sh ingest pfad/datei.pdf     # PDF einlesen
+     ```
+
+Alternativ direkt über `uv run`:
+
 ```bash
-# 1. Abhängigkeiten installieren
 uv sync --python 3.12
-
-# 2. Lokale Konfiguration anlegen (.env wird von Git ignoriert!)
-cp .env.example .env
-# -> OMLX_BASE_URL, OMLX_API_KEY und OMLX_MODEL in .env eintragen
-
-# 3. Verbindung & Qdrant-Status prüfen
 uv run vision-rag status
-
-# 4. Eigenes PDF (oder ganzen Ordner) verlustfrei in 3 Ebenen einlesen
-uv run vision-rag ingest pfad/zu/dokument.pdf --block-size 10 --workers 6
-
-# 5. Frage mit Live-Streaming & deterministischer Verifikation stellen
+uv run vision-rag ingest pfad/zu/dokument.pdf --workers 6
 uv run vision-rag ask "Fasse die wichtigsten Risiken und Kennzahlen zusammen." --mode hybrid_vision --max-pages 5
-
-# 6. Multi-Turn-Chat mit Append-Only OMLX KV-Cache starten
 uv run vision-rag chat --mode hybrid_vision
-
-# 7. Interaktive Web-UI mit Seitenbild-Vorschau starten
 uv run streamlit run src/vision_rag/app.py
-
-# 8. Eigenen 3-Modi-Benchmark auf dem synthetischen Demo-PDF ausführen
-uv run vision-rag benchmark --max-pages 4
 ```
 
 ---
