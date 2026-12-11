@@ -22,9 +22,9 @@ Statt Text mühsam aus Layouts zu retten, rendert dieses System jede PDF-Seite v
 ## Architektur im Überblick
 
 1. **Smart Ingestion (`ingest.py`) — Kein Datenverlust:**
-   - **Dual-Resolution Rendering (`PyMuPDF`):** Jede Seite wird lokal in Standard- (`1280 px`) und High-Res-Auflösung (`2048 px`) gespeichert; dichte Diagramm-/Tabellen-Seiten werden im Q&A automatisch in High-Res geladen.
-   - **Konservatives Smart Page Routing (`--smart-routing`):** Reine Fließtext-Seiten (`0` Bilder, `0` Tabellen, `≤ 1` Vektorzeichnung, keine Fußnoten `< 7,8pt`) werden lokal aus dem verlustfreien Text-Layer indiziert (ihre Seitenbilder bleiben trotzdem für Q&A auf Disk). Jede Seite mit Grafiken, Tabellen, Callout-Boxen oder Kleingedrucktem geht direkt an das VLM (`enable_thinking=False` + gecachtes System-Schema).
-   - **Druckseiten-Offset-Erkennung:** Erkennt automatisch den Versatz zwischen PDF-Seite und gedruckter Kopf-/Fußzeile (z. B. `+13` im NASA-Handbuch) für präzises Querverweis-Following.
+   - **3-Stufen-Bildauflösung (`PyMuPDF`):** Schnelles `1024 px`-Scan-Bild für die VLM-Indizierung; für Q&A liegen Standard- (`1280 px`) und High-Res-Seitenbilder (`2048 px`) verlustfrei auf Disk (dichte Diagramm-/Tabellen-Seiten werden im Q&A automatisch in High-Res geladen).
+   - **Template-Aware Smart Page Routing (`--smart-routing`):** Erkennt automatisch wiederkehrende Seiten-Templates (Header-/Footer-Balken, Rahmenlinien). Reine Textseiten ohne Abbildungen, Tabellen oder Kleinst-Fußnoten (`< 7,8pt`) werden lokal aus dem verlustfreien Text-Layer indiziert (~45 % weniger Index-Tokens; Seitenbilder bleiben für Q&A trotzdem vollständig erhalten). Jede Seite mit Grafiken, Tabellen, Callout-Boxen oder Kleingedrucktem geht direkt an das VLM (`enable_thinking=False` + gecachtes System-Schema).
+   - **Automatische Blockgröße & Druckseiten-Offset:** Wählt die Blockgröße dynamisch nach Dokumentlänge (`4 / 10 / 12` Seiten) und erkennt den Versatz zwischen PDF-Seite und gedruckter Seitenzahl (z. B. `+13` im NASA-Handbuch) für präzises Querverweis-Following.
    - **Resumable & Audited:** SHA-256-Deduplizierung, seitenweises Checkpoint-Speichern in SQLite und striktes 3-Ebenen-Completeness-Audit.
 
 2. **3-Ebenen-Qdrant-Vektordatenbank (`qdrant_store.py`, `retriever.py`):**
@@ -37,6 +37,20 @@ Statt Text mühsam aus Layouts zu retten, rendert dieses System jede PDF-Seite v
    - **Append-Only `HybridVisionChatSession`:** Hält bereits geladene Qdrant-Blöcke und Seitenbilder byte-identisch im OMLX Paged SSD KV-Cache und hängt bei Themenwechseln nur neu benötigte Seiten hinten an (**bis zu 99,9 % Cache-Hit** auf Folgefragen).
    - **Live-Token-Streaming:** Sofortige Ausgabe in CLI und Streamlit-UI inkl. vollständiger OMLX-Telemetrie (`TTFT`, `cached_tokens`, `gen_tok_s`).
    - **Deterministischer Verifier:** Prüft zitierte Seitenzahlen (`S. X`) und genannte Kennzahlen nachgelagert per Python gegen die geladenen Quellseiten.
+
+---
+
+## Welchen Modus wann nutzen?
+
+Das System unterstützt bewusst **beide Vision-Architekturen**, da klassisches Top-K-Retrieval und Long-Context unterschiedliche Stärken haben:
+
+| Modus | Ideal für | Warum? |
+|---|---|---|
+| **`Full Long-Context Vision`** (`full_vision`) | Dokumente bis **~80–100 Seiten** sowie **„Extrahiere ALLE …“**- / Gesamtdokument-Fragen | Lädt **alle Seitenbilder gleichzeitig** ins Kontextfenster (z. B. 46 Seiten ≈ 76k Tokens → `12/12` Kapitel-Elemente ohne Retrieval-Verlust). Ab Turn 2 liegen alle Bilder im OMLX-KV-Cache → Folgefragen in Sekunden. |
+| **`Hybrid Vision (3-Ebenen Qdrant)`** (`hybrid_vision`) | Große Handbücher (**100–1.000+ Seiten**) und **gezielte Detail-/Nachschlagefragen** | Hält den Prompt konstant schlank (~20–30k Tokens für 4–6 gezielte Seitenbilder + Ebene-2-Kontextblöcke). Append-Only KV-Cache liefert bis zu **99,9 % Cache-Hit** über Themenwechsel hinweg. |
+| **`Text-Chunk Baseline`** (`text_chunk_baseline`) | Benchmark-Vergleich & reine Volltext-Checks | Dient als kontrollierte Vergleichsbasis, um den Qualitätsgewinn gegenüber klassischem Text-RAG messbar zu machen. |
+
+> **Praxis-Tipp:** Bei Sammel-Aufgaben wie *„Extrahiere alle Anekdoten / Risiken / Prüfpunkte aus dem gesamten Dokument“* stößt jedes Top-K-RAG an ein mathematisches Limit, wenn 10+ Treffer über ebenso viele Kapitel verstreut sind und nur 4–6 Seiten geladen werden. Bis ~100 Seiten liefert `Full Long-Context Vision` hier 100 % Vollständigkeit.
 
 ---
 
@@ -83,6 +97,9 @@ vision_rag_poc/
 │   ├── benchmark.py                 # Automatisierter 3-Modi-Benchmark
 │   ├── cli.py                       # Typer + Rich CLI (inkl. Live-Streaming)
 │   └── app.py                       # Interaktive Streamlit Web-UI mit Seitenbild-Vorschau
+├── start.bat                        # 1-Klick-Start der Streamlit Web-UI (Windows)
+├── start.ps1                        # PowerShell-Launcher (UI, ingest, chat, status, benchmark)
+├── start.sh                         # Bash-Launcher für macOS / Linux (z. B. Mac Studio)
 ├── .env.example                     # Vorlage für eigene lokale Konfiguration
 ├── .gitignore                       # Schützt .env, DBs, PDFs & Cache vor Git-Commits
 └── pyproject.toml                   # uv / Python 3.12+ Projektdefinition
